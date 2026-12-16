@@ -1,0 +1,256 @@
+import os
+import sys
+import time
+import json
+import io
+import subprocess
+import platform
+
+# 1. INSTALACIÓN AUTO-GESTIONADA DE DEPENDENCIAS (Incluye Audio y Voz)
+def instalar_dependencias():
+    paquetes = {
+        "pyautogui": "pyautogui",
+        "PIL": "pillow",
+        "pyperclip": "pyperclip",
+        "google.genai": "google-genai",
+        "sounddevice": "sounddevice",
+        "scipy": "scipy",
+        "speech_recognition": "SpeechRecognition"
+    }
+    for modulo, paquete in paquetes.items():
+        try:
+            __import__(modulo)
+        except ImportError:
+            print(f"Instalando dependencia faltante: {paquete}...")
+            subprocess.check_call([sys.executable, "-m", "pip", "install", paquete])
+
+instalar_dependencias()
+
+import pyautogui
+import pyperclip
+import sounddevice as sd
+from scipy.io.wavfile import write as wav_write
+import speech_recognition as sr
+from google import genai
+from google.genai import types
+
+# 2. CONFIGURACIÓN DE SEGURIDAD Y SISTEMA OPERATIVO
+pyautogui.FAILSAFE = True
+pyautogui.PAUSE = 0.2
+ES_MAC = platform.system() == 'Darwin'
+MODIFICADOR_PEGAR = 'command' if ES_MAC else 'ctrl'
+
+# 3. MOTOR DE ESCUCHA POR VOZ (MICRÓFONO)
+def escuchar_orden_voz(segundos=6, fs=16000):
+    recognizer = sr.Recognizer()
+    print(f"\n🎙️ ESCUCHANDO ({segundos}s)... Hablá ahora:")
+    
+    # Graba audio directamente desde el micrófono por defecto en memoria RAM
+    grabacion = sd.rec(int(segundos * fs), samplerate=fs, channels=1, dtype='int16')
+    sd.wait()
+    print("⏳ Procesando tu voz...")
+
+    buffer_wav = io.BytesIO()
+    wav_write(buffer_wav, fs, grabacion)
+    buffer_wav.seek(0)
+
+    with sr.AudioFile(buffer_wav) as source:
+        audio_data = recognizer.record(source)
+        try:
+            # Transcripción en español (Argentina/Latinoamérica)
+            texto = recognizer.recognize_google(audio_data, language="es-AR")
+            print(f"🗣️ Entendido: '{texto}'")
+            return texto
+        except sr.UnknownValueError:
+            print("🔇 No se detectó voz clara.")
+            return None
+        except sr.RequestError as e:
+            print(f"❌ Error con el servicio de reconocimiento de voz: {e}")
+            return None
+
+# 4. MOTOR DE CAPTURA Y ESCALADO LÓGICO (Soporte Retina / DPI)
+def capturar_pantalla_en_memoria():
+    pil_img = pyautogui.screenshot()
+    ancho_logico, alto_logico = pyautogui.size()
+    return pil_img, ancho_logico, alto_logico
+
+def escalar_coordenadas(coords_norm, ancho_pantalla, alto_pantalla):
+    x = int((coords_norm[0] / 1000.0) * ancho_pantalla)
+    y = int((coords_norm[1] / 1000.0) * alto_pantalla)
+    x = max(0, min(x, ancho_pantalla - 1))
+    y = max(0, min(y, alto_pantalla - 1))
+    return x, y
+
+def escribir_texto_seguro(texto):
+    pyperclip.copy(texto)
+    time.sleep(0.1)
+    pyautogui.hotkey(MODIFICADOR_PEGAR, 'v')
+
+# 5. MOTOR DE VISIÓN (GEMINI / CEREBRO AGENTE)
+API_KEY = os.getenv("GEMINI_API_KEY", "")
+client = genai.Client(api_key=API_KEY) if API_KEY else None
+
+def analizar_pantalla_y_planear(instruccion, pil_img, width, height, historial_pasos):
+    if not client:
+        print("❌ Error: Falta la variable GEMINI_API_KEY en tu sistema.")
+        return None
+
+    historial_str = json.dumps(historial_pasos, ensure_ascii=False, indent=2) if historial_pasos else "[]"
+    so_nombre = "macOS" if ES_MAC else platform.system()
+    
+    prompt = f"""
+    Sos Titán OS Agent, un sistema soberano de control de escritorio por voz ejecutándose en {so_nombre}.
+    Orden hablada del usuario: "{instruccion}"
+    Dimensiones lógicas del monitor: {width}x{height} píxeles.
+    
+    HISTORIAL DE ÚLTIMAS ACCIONES:
+    {historial_str}
+    
+    INSTRUCCIONES DE COORDENADAS:
+    - Retorná las coordenadas X e Y NORMALIZADAS en una escala de 0 a 1000.
+    - Ejemplo: El centro de la pantalla es. La esquina superior izquierda es.
+    
+    Respondé únicamente un objeto JSON válido con esta estructura exacta:
+    {{
+      "pensamiento": "Qué ves en pantalla y por qué elegís esta acción",
+      "accion": "click" | "double_click" | "right_click" | "write" | "press_key" | "hotkey" | "scroll" | "wait" | "finish",
+      "coordenadas_norm": [X_norm, Y_norm],
+      "texto": "Texto a escribir, tecla única (ej: 'enter'), atajo separado por '+' (ej: 'ctrl+l' o 'command+space'), o dirección de scroll ('down'/'up')",
+      "requiere_confirmacion": false
+    }}
+    
+    REGLAS:
+    1. Si en el historial ves que repetiste la acción y la pantalla no cambió, usá "wait" o buscá una alternativa (ej: atajos de teclado).
+    2. Para "write", indicá en "coordenadas_norm" el campo de texto donde hacer clic antes de escribir.
+    3. Si el objetivo se cumplió por completo, usá "accion": "finish".
+    4. Para acciones irreversibles (borrar archivos, enviar correos, compras o cerrar sin guardar), poné "requiere_confirmacion": true.
+    """
+
+    try:
+        response = client.models.generate_content(
+            model='gemini-2.5-flash',
+            contents=[prompt, pil_img],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1
+            )
+        )
+        return json.loads(response.text)
+    except Exception as e:
+        print(f"❌ Error al consultar o parsear respuesta de Gemini: {e}")
+        return None
+
+# 6. EJECUTOR DE ACCIONES EN HARDWARE
+def ejecutar_accion(plan, ancho_pantalla, alto_pantalla):
+    if not plan:
+        return False, None
+        
+    pensamiento = plan.get("pensamiento", "")
+    accion = plan.get("accion", "")
+    coords_norm = plan.get("coordenadas_norm", [500, 500])
+    texto = plan.get("texto", "")
+    conf = plan.get("requiere_confirmacion", False)
+
+    print(f"\n🧠 [TITÁN]: {pensamiento}")
+    real_x, real_y = escalar_coordenadas(coords_norm, ancho_pantalla, alto_pantalla)
+
+    if conf:
+        print(f"⚠️ ACCIÓN SENSIBLE ({accion} en X:{real_x}, Y:{real_y} | '{texto}'). Decí 'SÍ' o 'CONFIRMAR' para autorizar...")
+        confirmacion_voz = escuchar_orden_voz(segundos=4)
+        if not confirmacion_voz or not any(p in confirmacion_voz.lower() for p in ["sí", "si", "confirmar", "dale", "autorizo"]):
+            print("❌ Acción cancelada por seguridad.")
+            return False, {"accion": "cancelada", "pensamiento": pensamiento}
+
+    registro_paso = {
+        "accion": accion,
+        "coordenadas": [real_x, real_y],
+        "texto": texto,
+        "pensamiento": pensamiento
+    }
+
+    if accion == "click":
+        print(f"👉 Clic en X:{real_x}, Y:{real_y}")
+        pyautogui.moveTo(real_x, real_y, duration=0.3)
+        pyautogui.click()
+    elif accion == "double_click":
+        print(f"👉 Doble Clic en X:{real_x}, Y:{real_y}")
+        pyautogui.moveTo(real_x, real_y, duration=0.3)
+        pyautogui.doubleClick()
+    elif accion == "right_click":
+        print(f"👉 Clic Derecho en X:{real_x}, Y:{real_y}")
+        pyautogui.moveTo(real_x, real_y, duration=0.3)
+        pyautogui.rightClick()
+    elif accion == "write":
+        print(f"✍️ Escribiendo texto en X:{real_x}, Y:{real_y} -> '{texto}'")
+        pyautogui.moveTo(real_x, real_y, duration=0.2)
+        pyautogui.click()
+        escribir_texto_seguro(texto)
+    elif accion == "press_key":
+        print(f"⌨️ Presionando tecla: '{texto}'")
+        pyautogui.press(texto.lower())
+    elif accion == "hotkey":
+        teclas = [t.strip().lower() for t in texto.split('+')]
+        print(f"⌨️ Atajo de teclado: {teclas}")
+        pyautogui.hotkey(*teclas)
+    elif accion == "scroll":
+        desplazamiento = -500 if texto.lower() == "down" else 500
+        print(f"🖱️ Scroll ({texto}) en X:{real_x}, Y:{real_y}")
+        pyautogui.moveTo(real_x, real_y, duration=0.2)
+        pyautogui.scroll(desplazamiento)
+    elif accion == "wait":
+        print("⏳ Esperando 2 segundos...")
+        time.sleep(2)
+    elif accion == "finish":
+        print("✅ Tarea completada con éxito.")
+        return True, registro_paso
+
+    return False, registro_paso
+
+# 7. BUCLE PRINCIPAL DE CONTROL POR VOZ
+def ejecutar_tarea(instruccion_usuario):
+    print("=" * 65)
+    print(f"🚀 EJECUTANDO: '{instruccion_usuario}'")
+    print("=" * 65)
+    
+    historial_pasos = []
+    pasos_maximos = 15
+    
+    for paso in range(1, pasos_maximos + 1):
+        print(f"\n--- Paso {paso}/{pasos_maximos} ---")
+        pil_img, w, h = capturar_pantalla_en_memoria()
+        plan = analizar_pantalla_y_planear(instruccion_usuario, pil_img, w, h, historial_pasos)
+        
+        if not plan:
+            print("⚠️ Sin respuesta válida. Reintentando...")
+            time.sleep(1.5)
+            continue
+
+        terminado, registro = ejecutar_accion(plan, w, h)
+        
+        if registro:
+            historial_pasos.append(registro)
+            if len(historial_pasos) > 5:
+                historial_pasos.pop(0)
+                
+        if terminado:
+            break
+            
+        time.sleep(0.8)
+
+if __name__ == "__main__":
+    print("=" * 65)
+    print("🎙️ AGENTE TITÁN SOBERANO - MODO MANOS LIBRES ACTIVADO")
+    print("🛡️ Mover el mouse a cualquier esquina aborta todo de inmediato.")
+    print("🛑 Decí 'salir', 'apagar' o 'terminar' para cerrar el agente.")
+    print("=" * 65)
+
+    while True:
+        orden = escuchar_orden_voz(segundos=6)
+        if not orden:
+            continue
+        
+        if any(palabra in orden.lower() for palabra in ["salir", "apagar", "terminar", "cerrar agente"]):
+            print("👋 Apagando Agente Titán. ¡Hasta luego!")
+            break
+            
+        ejecutar_tarea(orden)
